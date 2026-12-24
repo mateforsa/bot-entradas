@@ -25,8 +25,8 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: estado.json
-          key: estado-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: estado-
+          key: estado2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: estado2-
       - run: pip install --break-system-packages playwright
       - name: Revisar entradas
         env:
@@ -54,12 +54,12 @@ jobs:
           }).filter(Boolean)"""
 
           # Por cada boton, sube hasta el bloque que tiene la fecha y los horarios.
-          LEER_FECHAS = """() => [...document.querySelectorAll('button, a')].map(b => {
+          LEER_FECHAS = """() => [...document.querySelectorAll('button, a:not([href*="/show/"])')].map(b => {
             let n = b.parentElement;
             for (let i = 0; i < 5 && n; i++, n = n.parentElement) {
               const t = n.innerText || '';
               if (/horarios/i.test(t)) {
-                if ((t.match(/horarios/gi) || []).length > 1) return null;
+                if ((t.match(/horarios/gi) || []).length > 1 || t.length > 250) return null;
                 return {texto: t, boton: (b.innerText || '').trim(), apagado: !!b.disabled};
               }
             }
@@ -219,4 +219,4 @@ jobs:
         if: always()
         with:
           path: estado.json
-          key: estado-${{ github.run_id }}-${{ github.run_attempt }}
+          key: estado2-${{ github.run_id }}-${{ github.run_attempt }}

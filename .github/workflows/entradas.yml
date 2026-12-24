@@ -25,12 +25,13 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: estado.json
-          key: estado2-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: estado2-
+          key: estado3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: estado3-
       - run: pip install --break-system-packages playwright
       - name: Revisar entradas
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_AMIGO: ${{ secrets.NTFY_AMIGO }}
         run: |
           cat > bot.py <<'FIN_DEL_BOT'
           import json, os, re, sys, time, unicodedata, urllib.request
@@ -38,7 +39,9 @@ jobs:
 
           BASE = os.environ.get("BASE", "https://www.movistararena.com.ar")
           NTFY = os.environ.get("NTFY_URL", "https://ntfy.sh")
-          TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+          CANALES = {"1": os.environ.get("NTFY_TOPIC", "").strip(),
+                     "2": os.environ.get("NTFY_AMIGO", "").strip()}
+          CANALES = {k: v for k, v in CANALES.items() if v}
           SHOWS = os.environ.get("SHOWS", "TODOS")
           MINUTOS = float(os.environ.get("MINUTOS", "8"))   # cuanto dura cada corrida
           PAUSA = float(os.environ.get("PAUSA", "120"))     # segundos entre revisiones
@@ -88,8 +91,8 @@ jobs:
               return out
 
 
-          def avisar(titulo, mensaje, url=None, prioridad=3):
-              datos = {"topic": TOPIC, "title": titulo, "message": mensaje, "priority": prioridad,
+          def avisar(canal, titulo, mensaje, url=None, prioridad=3):
+              datos = {"topic": CANALES[canal], "title": titulo, "message": mensaje, "priority": prioridad,
                        "tags": ["ticket"]}
               if url:
                   datos["click"] = url
@@ -111,11 +114,35 @@ jobs:
               page.wait_for_timeout(1000)
 
 
-          def elegir(lista):
-              if norm(SHOWS) == "todos":
+          def leer_pedidos(canal, c):
+              """Lee lo que escribieron en el canal: 'shows: Tan Bionica, Rush' o 'estado'."""
+              try:
+                  url = f"{NTFY}/{CANALES[canal]}/json?poll=1&since=12h"
+                  lineas = urllib.request.urlopen(url, timeout=20).read().decode().splitlines()
+                  msgs = [json.loads(x) for x in lineas if x.strip()]
+              except Exception as e:
+                  print("no pude leer el canal", canal, type(e).__name__)
+                  return
+              for m in sorted(msgs, key=lambda m: m.get("time", 0)):
+                  if m.get("event") != "message" or m.get("time", 0) <= c["ultimo"]:
+                      continue
+                  c["ultimo"] = m["time"]
+                  if m.get("title"):            # es un aviso del propio bot
+                      continue
+                  texto = (m.get("message") or "").strip()[:500]
+                  p = re.match(r"shows?\b\s*:?\s*(.+)", texto, re.I | re.S)
+                  if p:
+                      c["pedido"] = ", ".join(x.strip() for x in re.split(r"[,\n]", p[1]) if x.strip())
+                      c["config"] = None
+                  elif norm(texto) == "estado":
+                      c["config"] = None
+
+
+          def elegir(lista, pedido):
+              if norm(pedido) == "todos":
                   return lista, []
               elegidos, faltan = [], []
-              for p in (x.strip() for x in SHOWS.split(",")):
+              for p in (x.strip() for x in pedido.split(",")):
                   if not p:
                       continue
                   if "/show/" in p:
@@ -135,9 +162,10 @@ jobs:
                   if s["url"] not in vistos:
                       vistos.add(s["url"])
                       lista.append(s)
-              shows, faltan = elegir(lista)
+              elegidos = {k: elegir(lista, est["canales"][k]["pedido"]) for k in CANALES}
               leidos = 0
-              for s in shows:
+              a_leer = [s for s in lista if any(s in e[0] for e in elegidos.values())]
+              for s in a_leer:
                   try:
                       abrir(page, s["url"], "() => /horarios/i.test(document.body.innerText)")
                       fechas = interpretar(page.evaluate(LEER_FECHAS))
@@ -147,63 +175,85 @@ jobs:
                   if not fechas:
                       continue
                   leidos += 1
-                  antes = est["shows"].setdefault(s["url"], {})
-                  nuevas = [f for f, libre in fechas.items() if libre and antes.get(f) is False]
                   print(s["nombre"], {f: "HAY" if v else "agotado" for f, v in fechas.items()})
-                  if nuevas and not avisar(f"¡Entradas para {s['nombre']}!",
-                                           "Se liberaron: " + ", ".join(nuevas) + ". Tocá para comprar.",
-                                           s["url"], 5):
-                      for f in nuevas:          # no salio: lo reintenta en la proxima
-                          fechas[f] = False
-                  antes.update(fechas)
-              return shows, faltan, leidos
+                  for k, (shows, _) in elegidos.items():
+                      if s not in shows:
+                          continue
+                      antes = est["canales"][k]["shows"].setdefault(s["url"], {})
+                      ahora = dict(fechas)
+                      nuevas = [f for f, libre in ahora.items() if libre and antes.get(f) is False]
+                      if nuevas and not avisar(k, f"¡Entradas para {s['nombre']}!",
+                                               "Se liberaron: " + ", ".join(nuevas) + ". Tocá para comprar.",
+                                               s["url"], 5):
+                          for f in nuevas:      # no salio: lo reintenta en la proxima
+                              ahora[f] = False
+                      antes.update(ahora)
+              return elegidos, leidos > 0 or not a_leer
 
 
-          def resumen(shows, faltan, est):
-              if norm(SHOWS) == "todos":
-                  n = sum(not v for s in shows for v in est["shows"].get(s["url"], {}).values())
+          def resumen(pedido, shows, faltan, vistos):
+              if not pedido:
+                  return AYUDA
+              if norm(pedido) == "todos":
+                  n = sum(not v for s in shows for v in vistos.get(s["url"], {}).values())
                   txt = f"Vigilo {len(shows)} shows. Fechas agotadas ahora: {n}."
               else:
                   txt = "\n".join(
                       s["nombre"] + ": " + (", ".join(f"{f} ({'hay' if v else 'agotado'})"
-                                            for f, v in est["shows"].get(s["url"], {}).items()) or "sin leer")
+                                            for f, v in vistos.get(s["url"], {}).items()) or "todavía sin leer")
                       for s in shows)
               if faltan:
                   txt += "\nNo encontré: " + ", ".join(faltan)
-              return txt
+              return txt.strip()
+
+
+          AYUDA = ("Todavía no elegiste shows. Escribí en este canal, por ejemplo:\n"
+                   "shows: Tan Bionica, Quevedo")
 
 
           def main():
-              if not TOPIC:
+              if "1" not in CANALES:
                   sys.exit("Falta el secreto NTFY_TOPIC")
+              if len(set(CANALES.values())) < len(CANALES):
+                  sys.exit("NTFY_AMIGO tiene que ser un canal distinto de NTFY_TOPIC")
               try:
                   est = json.load(open(ESTADO))
               except Exception:
-                  est = {"shows": {}, "fallas": 0, "config": None}
+                  est = {"fallas": 0, "canales": {}}
+              for k in CANALES:
+                  est["canales"].setdefault(k, {"pedido": SHOWS if k == "1" else "", "ultimo": 0,
+                                                "config": None, "shows": {}})
               fin = time.time() + MINUTOS * 60
               with sync_playwright() as p:
                   nav = p.chromium.launch(channel=os.environ.get("CANAL", "chrome"))
                   while True:
+                      for k in CANALES:
+                          leer_pedidos(k, est["canales"][k])
                       page = nav.new_page(locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
                       try:
-                          shows, faltan, leidos = ronda(page, est)
-                          ok = leidos > 0
+                          elegidos, ok = ronda(page, est)
                       except Exception as e:
                           print("falló la ronda:", type(e).__name__, str(e)[:200])
-                          shows, faltan, ok = [], [], False
+                          elegidos, ok = {}, False
                       page.close()
                       if ok:
                           if est["fallas"] >= FALLAS_MAX:
-                              avisar("Bot funcionando de nuevo", "Ya puedo leer la página otra vez.")
+                              for k in CANALES:
+                                  avisar(k, "Bot funcionando de nuevo", "Ya puedo leer la página otra vez.")
                           est["fallas"] = 0
-                          if est["config"] != SHOWS and avisar("Bot activo", resumen(shows, faltan, est)):
-                              est["config"] = SHOWS
+                          for k, (shows, faltan) in elegidos.items():
+                              c = est["canales"][k]
+                              config = [c["pedido"], faltan]
+                              if c["config"] != config and avisar(
+                                      k, "Bot activo", resumen(c["pedido"], shows, faltan, c["shows"])):
+                                  c["config"] = config
                       else:
                           est["fallas"] += 1
                           if est["fallas"] == FALLAS_MAX:
-                              avisar("El bot no puede leer la página",
-                                     "Fallaron 5 revisiones seguidas. Revisá a mano: puede ser el nombre "
-                                     "del show, un cambio en la web o que ya no figure.", BASE + "/shows", 4)
+                              for k in CANALES:
+                                  avisar(k, "El bot no puede leer la página",
+                                         "Fallaron 5 revisiones seguidas. Mirá la web a mano mientras tanto.",
+                                         BASE + "/shows", 4)
                       json.dump(est, open(ESTADO, "w"), ensure_ascii=False)
                       if time.time() + PAUSA >= fin:
                           break
@@ -219,4 +269,4 @@ jobs:
         if: always()
         with:
           path: estado.json
-          key: estado2-${{ github.run_id }}-${{ github.run_attempt }}
+          key: estado3-${{ github.run_id }}-${{ github.run_attempt }}

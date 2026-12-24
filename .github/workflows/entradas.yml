@@ -1,0 +1,222 @@
+name: Entradas Movistar Arena
+
+on:
+  workflow_dispatch:
+  push:
+  schedule:
+    - cron: "3-58/5 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: entradas
+
+env:
+  # Shows a vigilar, separados por coma. Ejemplo: "Tan Bionica, Rush"
+  # TODOS = avisa por cualquier show agotado que libere entradas.
+  SHOWS: "TODOS"
+
+jobs:
+  vigilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: estado.json
+          key: estado-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: estado-
+      - run: pip install --break-system-packages playwright
+      - name: Revisar entradas
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          cat > bot.py <<'FIN_DEL_BOT'
+          import json, os, re, sys, time, unicodedata, urllib.request
+          from playwright.sync_api import sync_playwright
+
+          BASE = os.environ.get("BASE", "https://www.movistararena.com.ar")
+          NTFY = os.environ.get("NTFY_URL", "https://ntfy.sh")
+          TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+          SHOWS = os.environ.get("SHOWS", "TODOS")
+          MINUTOS = float(os.environ.get("MINUTOS", "8"))   # cuanto dura cada corrida
+          PAUSA = float(os.environ.get("PAUSA", "120"))     # segundos entre revisiones
+          ESTADO = "estado.json"
+          FALLAS_MAX = 5
+
+          LEER_LISTA = """() => [...document.querySelectorAll('h3')].map(h => {
+            let n = h;
+            for (let i = 0; i < 6 && n; i++, n = n.parentElement) {
+              const a = n.querySelector('a[href*="/show/"]');
+              if (a) return {nombre: h.textContent.trim(), url: a.href.split('?')[0]};
+            }
+          }).filter(Boolean)"""
+
+          # Por cada boton, sube hasta el bloque que tiene la fecha y los horarios.
+          LEER_FECHAS = """() => [...document.querySelectorAll('button, a')].map(b => {
+            let n = b.parentElement;
+            for (let i = 0; i < 5 && n; i++, n = n.parentElement) {
+              const t = n.innerText || '';
+              if (/horarios/i.test(t)) {
+                if ((t.match(/horarios/gi) || []).length > 1) return null;
+                return {texto: t, boton: (b.innerText || '').trim(), apagado: !!b.disabled};
+              }
+            }
+          }).filter(Boolean)"""
+
+          FECHA = re.compile(r"(\d{1,2})\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|"
+                             r"septiembre|setiembre|octubre|noviembre|diciembre)", re.I)
+
+
+          def norm(s):
+              s = unicodedata.normalize("NFD", s.lower())
+              return "".join(c for c in s if c.isalnum())
+
+
+          def interpretar(filas):
+              """{'11 febrero 21:00': True si se puede comprar, False si no}"""
+              out = {}
+              for f in filas:
+                  m = FECHA.search(f["texto"])
+                  if not m or not f["boton"]:
+                      continue
+                  horas = re.findall(r"\d{1,2}:\d{2}", f["texto"])
+                  clave = f"{int(m[1])} {m[2].lower()}" + (f" {horas[-1]}" if horas else "")
+                  libre = "comprar" in f["boton"].lower() and not f["apagado"]
+                  out[clave] = out.get(clave, False) or libre
+              return out
+
+
+          def avisar(titulo, mensaje, url=None, prioridad=3):
+              datos = {"topic": TOPIC, "title": titulo, "message": mensaje, "priority": prioridad,
+                       "tags": ["ticket"]}
+              if url:
+                  datos["click"] = url
+              req = urllib.request.Request(NTFY, json.dumps(datos).encode(),
+                                           {"Content-Type": "application/json"})
+              for intento in range(3):
+                  try:
+                      urllib.request.urlopen(req, timeout=20).read()
+                      return True
+                  except Exception as e:
+                      print("no salio el aviso:", type(e).__name__)
+                      time.sleep(3 * (intento + 1))
+              return False
+
+
+          def abrir(page, url, esperar):
+              page.goto(url, wait_until="domcontentloaded", timeout=45000)
+              page.wait_for_function(esperar, timeout=30000)
+              page.wait_for_timeout(1000)
+
+
+          def elegir(lista):
+              if norm(SHOWS) == "todos":
+                  return lista, []
+              elegidos, faltan = [], []
+              for p in (x.strip() for x in SHOWS.split(",")):
+                  if not p:
+                      continue
+                  if "/show/" in p:
+                      hit = [s for s in lista if s["url"].split("/show/")[1] == p.split("/show/")[1].split("?")[0].strip("/")]
+                  else:
+                      hit = [s for s in lista if norm(p) in norm(s["nombre"])]
+                  elegidos += [h for h in hit if h not in elegidos]
+                  if not hit:
+                      faltan.append(p)
+              return elegidos, faltan
+
+
+          def ronda(page, est):
+              abrir(page, BASE + "/shows", "() => document.querySelector('h3') && document.querySelector('a[href*=\"/show/\"]')")
+              vistos, lista = set(), []
+              for s in page.evaluate(LEER_LISTA):
+                  if s["url"] not in vistos:
+                      vistos.add(s["url"])
+                      lista.append(s)
+              shows, faltan = elegir(lista)
+              leidos = 0
+              for s in shows:
+                  try:
+                      abrir(page, s["url"], "() => /horarios/i.test(document.body.innerText)")
+                      fechas = interpretar(page.evaluate(LEER_FECHAS))
+                  except Exception as e:
+                      print("no pude leer", s["nombre"], type(e).__name__)
+                      continue
+                  if not fechas:
+                      continue
+                  leidos += 1
+                  antes = est["shows"].setdefault(s["url"], {})
+                  nuevas = [f for f, libre in fechas.items() if libre and antes.get(f) is False]
+                  print(s["nombre"], {f: "HAY" if v else "agotado" for f, v in fechas.items()})
+                  if nuevas and not avisar(f"¡Entradas para {s['nombre']}!",
+                                           "Se liberaron: " + ", ".join(nuevas) + ". Tocá para comprar.",
+                                           s["url"], 5):
+                      for f in nuevas:          # no salio: lo reintenta en la proxima
+                          fechas[f] = False
+                  antes.update(fechas)
+              return shows, faltan, leidos
+
+
+          def resumen(shows, faltan, est):
+              if norm(SHOWS) == "todos":
+                  n = sum(not v for s in shows for v in est["shows"].get(s["url"], {}).values())
+                  txt = f"Vigilo {len(shows)} shows. Fechas agotadas ahora: {n}."
+              else:
+                  txt = "\n".join(
+                      s["nombre"] + ": " + (", ".join(f"{f} ({'hay' if v else 'agotado'})"
+                                            for f, v in est["shows"].get(s["url"], {}).items()) or "sin leer")
+                      for s in shows)
+              if faltan:
+                  txt += "\nNo encontré: " + ", ".join(faltan)
+              return txt
+
+
+          def main():
+              if not TOPIC:
+                  sys.exit("Falta el secreto NTFY_TOPIC")
+              try:
+                  est = json.load(open(ESTADO))
+              except Exception:
+                  est = {"shows": {}, "fallas": 0, "config": None}
+              fin = time.time() + MINUTOS * 60
+              with sync_playwright() as p:
+                  nav = p.chromium.launch(channel=os.environ.get("CANAL", "chrome"))
+                  while True:
+                      page = nav.new_page(locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
+                      try:
+                          shows, faltan, leidos = ronda(page, est)
+                          ok = leidos > 0
+                      except Exception as e:
+                          print("falló la ronda:", type(e).__name__, str(e)[:200])
+                          shows, faltan, ok = [], [], False
+                      page.close()
+                      if ok:
+                          if est["fallas"] >= FALLAS_MAX:
+                              avisar("Bot funcionando de nuevo", "Ya puedo leer la página otra vez.")
+                          est["fallas"] = 0
+                          if est["config"] != SHOWS and avisar("Bot activo", resumen(shows, faltan, est)):
+                              est["config"] = SHOWS
+                      else:
+                          est["fallas"] += 1
+                          if est["fallas"] == FALLAS_MAX:
+                              avisar("El bot no puede leer la página",
+                                     "Fallaron 5 revisiones seguidas. Revisá a mano: puede ser el nombre "
+                                     "del show, un cambio en la web o que ya no figure.", BASE + "/shows", 4)
+                      json.dump(est, open(ESTADO, "w"), ensure_ascii=False)
+                      if time.time() + PAUSA >= fin:
+                          break
+                      time.sleep(PAUSA)
+                  nav.close()
+
+
+          if __name__ == "__main__":
+              main()
+          FIN_DEL_BOT
+          python3 -u bot.py
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: estado.json
+          key: estado-${{ github.run_id }}-${{ github.run_attempt }}

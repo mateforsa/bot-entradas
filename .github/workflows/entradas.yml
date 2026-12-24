@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: write   # para lanzar la corrida siguiente
 
 concurrency:
   group: entradas
@@ -20,7 +21,7 @@ env:
 jobs:
   vigilar:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/cache/restore@v4
         with:
@@ -29,6 +30,7 @@ jobs:
           restore-keys: estado3-
       - run: pip install --break-system-packages playwright
       - name: Revisar entradas
+        id: bot
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_AMIGO: ${{ secrets.NTFY_AMIGO }}
@@ -43,7 +45,7 @@ jobs:
                      "2": os.environ.get("NTFY_AMIGO", "").strip()}
           CANALES = {k: v for k, v in CANALES.items() if v}
           SHOWS = os.environ.get("SHOWS", "TODOS")
-          MINUTOS = float(os.environ.get("MINUTOS", "8"))   # cuanto dura cada corrida
+          MINUTOS = float(os.environ.get("MINUTOS", "15"))   # cuanto dura cada corrida
           PAUSA = float(os.environ.get("PAUSA", "120"))     # segundos entre revisiones
           ESTADO = "estado.json"
           FALLAS_MAX = 5
@@ -270,3 +272,10 @@ jobs:
         with:
           path: estado.json
           key: estado3-${{ github.run_id }}-${{ github.run_attempt }}
+      # Solo si el bot termino bien, para no repetir errores sin parar.
+      # Para frenarlo: Actions > Entradas Movistar Arena > ... > Disable workflow
+      - name: Lanzar la siguiente
+        if: ${{ !cancelled() && steps.bot.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run entradas.yml -R ${{ github.repository }} --ref main
